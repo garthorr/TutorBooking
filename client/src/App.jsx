@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { useParams } from 'react-router-dom'
-import { format, addDays, isBefore, startOfDay, getDay } from 'date-fns'
+import { format } from 'date-fns'
 import './App.css'
 import config from './config'
 import { applyTheme } from './theme'
+import { fetchOpenTimes } from './openTimes'
 import Captcha from './components/Captcha'
 
 /* ── Timezone helpers ───────────────────────────────────────────────────────
@@ -121,15 +122,15 @@ function StepIndicator({ steps = ['Meeting', 'Date & time', 'Your info'], step }
 /* ── Mini calendar ──────────────────────────────────────────────────────── */
 const MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December']
 
-function MiniCalendar({ value, onChange, isDateDisabled, onMonthChange, today = new Date(), maxAdvanceDays = 90, loading = false }) {
-  const [view, setView] = useState(() => ({ year: today.getFullYear(), month: today.getMonth() }))
-  const mountedRef = useRef(false)
+const currentMonth = () => {
+  const now = new Date()
+  return { year: now.getFullYear(), month: now.getMonth() }
+}
 
-  useEffect(() => {
-    if (!mountedRef.current) { mountedRef.current = true; return }
-    onMonthChange?.(new Date(view.year, view.month, 1))
-  }, [view.year, view.month])
-
+// The month on show ({ year, month }) belongs to the parent, which has to load
+// that month's open days. Kept in here, it reset to this month whenever the
+// calendar was re-mounted while the open days stayed on another one.
+function MiniCalendar({ value, onChange, isDateDisabled, view, onViewChange, today = new Date(), maxAdvanceDays = 90, loading = false }) {
   const firstOfMonth = new Date(view.year, view.month, 1)
   const startPad = firstOfMonth.getDay()
   const daysInMonth = new Date(view.year, view.month + 1, 0).getDate()
@@ -140,8 +141,8 @@ function MiniCalendar({ value, onChange, isDateDisabled, onMonthChange, today = 
   const lastAllowed = new Date(maxDate.getFullYear(), maxDate.getMonth(), 1)
   const canGoNext = (view.year < lastAllowed.getFullYear()) || (view.year === lastAllowed.getFullYear() && view.month < lastAllowed.getMonth())
 
-  const prev = () => canGoPrev && setView(v => v.month === 0 ? { year: v.year - 1, month: 11 } : { ...v, month: v.month - 1 })
-  const next = () => canGoNext && setView(v => v.month === 11 ? { year: v.year + 1, month: 0 } : { ...v, month: v.month + 1 })
+  const prev = () => canGoPrev && onViewChange(view.month === 0 ? { year: view.year - 1, month: 11 } : { ...view, month: view.month - 1 })
+  const next = () => canGoNext && onViewChange(view.month === 11 ? { year: view.year + 1, month: 0 } : { ...view, month: view.month + 1 })
 
   const cells = []
   for (let i = 0; i < startPad; i++) cells.push(<div className="cal-blank" key={'b' + i} />)
@@ -236,50 +237,12 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 // Keep in step with MAX_GUESTS in server/services/guests.js, which enforces it.
 const MAX_GUESTS = 5
 
-const DEFAULT_MEETING_TYPES = [
-  {
-    id: 'phone-call',
-    label: config.meetingTypes.phoneCall.label,
-    description: config.meetingTypes.phoneCall.description,
-    icon: config.meetingTypes.phoneCall.icon,
-    enabled: config.meetingTypes.phoneCall.enabled,
-    order: 0,
-    sessionDuration: config.phoneCall.sessionDuration,
-    availability: config.phoneCall.availability,
-    isBuiltin: true,
-    requiresSchool: false
-  },
-  {
-    id: 'google-meet',
-    label: config.meetingTypes.googleMeet.label,
-    description: config.meetingTypes.googleMeet.description,
-    icon: config.meetingTypes.googleMeet.icon,
-    enabled: config.meetingTypes.googleMeet.enabled,
-    order: 1,
-    sessionDuration: config.googleMeet.sessionDuration,
-    availability: config.googleMeet.availability,
-    isBuiltin: true,
-    requiresSchool: false
-  },
-  {
-    id: 'physical',
-    label: config.meetingTypes.physical.label,
-    description: config.meetingTypes.physical.description,
-    icon: config.meetingTypes.physical.icon,
-    enabled: config.meetingTypes.physical.enabled,
-    order: 2,
-    sessionDuration: null,
-    availability: null,
-    isBuiltin: true,
-    requiresSchool: true
-  }
-]
-
 function App() {
   const [step, setStep] = useState(1)
   const [schools, setSchools] = useState([])
-  const [meetingTypes, setMeetingTypes] = useState(DEFAULT_MEETING_TYPES)
+  const [meetingTypes, setMeetingTypes] = useState([])
   const [typesLoaded, setTypesLoaded] = useState(false)
+  const [typesFailed, setTypesFailed] = useState(false)
   // Single-type mode: /book/:typeId (or /?type=...) locks the page to one
   // meeting type — the chooser step is skipped and other types stay hidden.
   const { typeId: routeTypeId } = useParams()
@@ -291,7 +254,6 @@ function App() {
     businessName: config.businessName,
     businessDescription: config.businessDescription,
     customLocationDuration: config.locationOptions.customLocationSessionDuration,
-    customLocationAvailability: config.locationOptions.customLocationAvailability,
     maxAdvanceDays: config.booking.advanceBookingDays
   })
 
@@ -308,10 +270,12 @@ function App() {
       .then(data => { if (data?.dataUrl) setLogoUrl(data.dataUrl) })
       .catch(() => {})
 
+    // No fallback here either: an empty list means the tutor has switched every
+    // type off, and offering made-up ones leads to bookings the server refuses.
     fetch('/api/meeting-types')
-      .then(r => r.ok ? r.json() : null)
-      .then(data => { if (Array.isArray(data) && data.length > 0) setMeetingTypes(data) })
-      .catch(() => {})
+      .then(r => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
+      .then(setMeetingTypes)
+      .catch(() => setTypesFailed(true))
       .finally(() => setTypesLoaded(true))
 
     fetch('/api/config')
@@ -323,9 +287,6 @@ function App() {
           businessName: data.businessName || config.businessName,
           businessDescription: data.businessDescription || config.businessDescription,
           customLocationDuration: data.customLocationDuration || config.locationOptions.customLocationSessionDuration,
-          // Served by the API so the slots offered here match the ones the
-          // server will accept; the bundled copy is only a fallback.
-          customLocationAvailability: data.customLocationAvailability || config.locationOptions.customLocationAvailability,
           // Served so the calendar stops where the server stops accepting.
           maxAdvanceDays: data.maxAdvanceDays || config.booking.advanceBookingDays
         })
@@ -352,11 +313,19 @@ function App() {
     guests: []
   })
   const [availableSlots, setAvailableSlots] = useState([])
+  const [loadingSlots, setLoadingSlots] = useState(false)
   const [availableDates, setAvailableDates] = useState(null)
   const [loadingDays, setLoadingDays] = useState(false)
+  const [calendarMonth, setCalendarMonth] = useState(currentMonth)
+  const [availabilityError, setAvailabilityError] = useState('')
+  // Bumped to reload open days and times, e.g. after someone else took a slot.
+  const [availabilityVersion, setAvailabilityVersion] = useState(0)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isBooked, setIsBooked] = useState(false)
   const [manageToken, setManageToken] = useState(null)
+  // Whether Google Calendar took the booking, and so sent an invite.
+  const [inviteSent, setInviteSent] = useState(false)
+  const [hasMeetLink, setHasMeetLink] = useState(false)
   const [isCustomLocation, setIsCustomLocation] = useState(false)
   const [selectedSchool, setSelectedSchool] = useState(null)
   const [logoUrl, setLogoUrl] = useState(null)
@@ -370,160 +339,46 @@ function App() {
 
   const getMeetingType = (id) => meetingTypes.find(t => t.id === id)
 
-  const isDateInOverrides = (date, overrides) => {
-    if (!overrides || !Array.isArray(overrides)) return false
-    const target = format(date, 'yyyy-MM-dd')
-    return overrides.some(override => {
-      if (typeof override === 'string') return override === target
-      else if (override.start && override.end) return target >= override.start && target <= override.end
-      return false
-    })
-  }
+  // Enough has been chosen to look up open times: a meeting type, and a location
+  // when the type needs one. The server works out the hours from these two ids.
+  const chosenType = getMeetingType(bookingData.meetingType)
+  const canCheckTimes = Boolean(chosenType && (!chosenType.requiresSchool || bookingData.schoolId))
 
-  const fetchAvailableDays = async (month, year, school, meetingType, isCustom) => {
-    let schoolId = ''
-    let sessionDuration = 60
-    let availabilityBlocks = null
-
-    const mt = getMeetingType(meetingType)
-    const mtAvailableDates = mt?.availableDates || null
-    const mtUnavailableDates = mt?.unavailableDates || null
-
-    if (mt && !mt.requiresSchool) {
-      schoolId = ''
-      sessionDuration = mt.sessionDuration
-      availabilityBlocks = mt.availability
-    } else if (isCustom) {
-      schoolId = 'custom'
-      sessionDuration = siteConfig.customLocationDuration
-      availabilityBlocks = siteConfig.customLocationAvailability
-    } else if (school) {
-      schoolId = school.id
-      sessionDuration = school.sessionDuration
-      availabilityBlocks = school.availability
-    } else {
-      setAvailableDates(null)
-      return
-    }
-
+  // Both effects below ignore a reply that arrives after the visitor has moved on
+  // to another month, day or location, so a slow one can't replace a newer one.
+  useEffect(() => {
+    setAvailableDates(null)
+    if (!canCheckTimes) return
+    let outdated = false
     setLoadingDays(true)
-    try {
-      const res = await fetch('/api/availability/days', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          year, month, schoolId, sessionDuration, availabilityBlocks,
-          availableDates: mtAvailableDates,
-          unavailableDates: mtUnavailableDates,
-          // Lets the server apply this type's own minimum notice.
-          meetingType
-        })
-      })
-      if (res.ok) {
-        const data = await res.json()
-        setAvailableDates(new Set(data.availableDates))
-      }
-    } catch (err) {
-      console.error('Error fetching available days:', err)
-    } finally {
-      setLoadingDays(false)
-    }
-  }
+    setAvailabilityError('')
+    fetchOpenTimes('/api/availability/days', {
+      ...calendarMonth, meetingType: bookingData.meetingType, schoolId: bookingData.schoolId
+    })
+      .then(data => { if (!outdated) setAvailableDates(new Set(data.availableDates)) })
+      .catch(err => { if (!outdated) setAvailabilityError(err.message) })
+      .finally(() => { if (!outdated) setLoadingDays(false) })
+    return () => { outdated = true }
+  }, [calendarMonth, canCheckTimes, bookingData.meetingType, bookingData.schoolId, availabilityVersion])
 
   useEffect(() => {
-    const mt = getMeetingType(bookingData.meetingType)
-    if ((mt && !mt.requiresSchool) || selectedSchool || isCustomLocation) {
-      const now = new Date()
-      fetchAvailableDays(now.getMonth(), now.getFullYear(), selectedSchool, bookingData.meetingType, isCustomLocation)
-    } else {
-      setAvailableDates(null)
-    }
-  }, [selectedSchool, isCustomLocation, bookingData.meetingType, meetingTypes])
-
-  useEffect(() => {
-    const mt = getMeetingType(bookingData.meetingType)
-    if (bookingData.date && ((mt && !mt.requiresSchool) || selectedSchool || isCustomLocation)) {
-      generateTimeSlots(bookingData.date)
-    }
-  }, [bookingData.date, selectedSchool, isCustomLocation, bookingData.meetingType])
-
-  const generateTimeSlots = async (date) => {
-    const dayOfWeek = getDay(date)
-    let availability = []
-    let sessionDuration = 60
-    let schoolId = ''
-
-    const mt = getMeetingType(bookingData.meetingType)
-    const mtAvailableDates = mt?.availableDates || null
-    const mtUnavailableDates = mt?.unavailableDates || null
-
-    if (mt && !mt.requiresSchool) {
-      availability = (mt.availability || {})[dayOfWeek] || []
-      sessionDuration = mt.sessionDuration
-      schoolId = ''
-    } else if (isCustomLocation) {
-      availability = (siteConfig.customLocationAvailability || {})[dayOfWeek] || []
-      sessionDuration = siteConfig.customLocationDuration
-      schoolId = 'custom'
-    } else if (selectedSchool) {
-      availability = selectedSchool.availability[dayOfWeek] || []
-      sessionDuration = selectedSchool.sessionDuration
-      schoolId = selectedSchool.id
-    }
-
-    if (availability.length === 0) { setAvailableSlots([]); return }
-
-    try {
-      const response = await fetch('/api/availability', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: format(date, 'yyyy-MM-dd'), schoolId, sessionDuration, availabilityBlocks: availability,
-          availableDates: mtAvailableDates,
-          unavailableDates: mtUnavailableDates,
-          meetingType: bookingData.meetingType
-        })
+    setAvailableSlots([])
+    if (!canCheckTimes || !bookingData.date) return
+    let outdated = false
+    setLoadingSlots(true)
+    setAvailabilityError('')
+    fetchOpenTimes('/api/availability', {
+      date: format(bookingData.date, 'yyyy-MM-dd'), meetingType: bookingData.meetingType, schoolId: bookingData.schoolId
+    })
+      .then(data => {
+        if (!outdated) setAvailableSlots(data.slots.map(slot => ({ time: new Date(slot.time), available: true, blockName: slot.blockName || null })))
       })
-      if (response.ok) {
-        const data = await response.json()
-        setAvailableSlots(data.slots.map(slot => ({ time: new Date(slot.time), available: true, blockName: slot.blockName || null })))
-      } else {
-        setAvailableSlots([])
-      }
-    } catch (error) {
-      console.error('Error fetching availability:', error)
-      setAvailableSlots([])
-    }
-  }
+      .catch(err => { if (!outdated) setAvailabilityError(err.message) })
+      .finally(() => { if (!outdated) setLoadingSlots(false) })
+    return () => { outdated = true }
+  }, [bookingData.date, canCheckTimes, bookingData.meetingType, bookingData.schoolId, availabilityVersion])
 
-  const isDateDisabled = (date) => {
-    if (isBefore(startOfDay(date), startOfDay(new Date()))) return true
-
-    const mt = getMeetingType(bookingData.meetingType)
-    if (mt) {
-      if (isDateInOverrides(date, mt.unavailableDates)) return true
-      if (mt.availableDates && mt.availableDates.length > 0) {
-        if (!isDateInOverrides(date, mt.availableDates)) return true
-      }
-    }
-
-    if (availableDates !== null) return !availableDates.has(format(date, 'yyyy-MM-dd'))
-
-    const dayOfWeek = getDay(date)
-    let blocks = []
-    if (mt && !mt.requiresSchool) {
-      blocks = (mt.availability || {})[dayOfWeek] || []
-    } else if (isCustomLocation) {
-      blocks = (siteConfig.customLocationAvailability || {})[dayOfWeek] || []
-    } else if (selectedSchool) {
-      blocks = selectedSchool.availability[dayOfWeek] || []
-    }
-    return blocks.length === 0
-  }
-
-  const handleMonthChange = (date) => {
-    fetchAvailableDays(date.getMonth(), date.getFullYear(), selectedSchool, bookingData.meetingType, isCustomLocation)
-  }
+  const isDateDisabled = (date) => !availableDates?.has(format(date, 'yyyy-MM-dd'))
 
   const handleNext = () => setStep(step + 1)
   const handleBack = () => setStep(step - 1)
@@ -532,6 +387,7 @@ function App() {
 
   const handleMeetingTypeSelect = (type) => {
     const mt = getMeetingType(type)
+    setCalendarMonth(currentMonth())
     setBookingData({
       ...bookingData,
       meetingType: type,
@@ -587,6 +443,7 @@ function App() {
   const heroEyebrow = lockedType ? `Schedule · ${lockedType.label}` : 'Schedule a session'
 
   const handleLocationSelect = (schoolId) => {
+    setCalendarMonth(currentMonth())
     if (schoolId === CUSTOM_LOCATION_VALUE) {
       setIsCustomLocation(true)
       setSelectedSchool(null)
@@ -667,6 +524,8 @@ function App() {
       const data = await response.json().catch(() => ({}))
       if (response.ok) {
         if (data?.booking?.manageToken) setManageToken(data.booking.manageToken)
+        setInviteSent(Boolean(data?.booking?.calendarEventId))
+        setHasMeetLink(Boolean(data?.booking?.meetLink))
         setIsBooked(true)
         return
       }
@@ -679,7 +538,7 @@ function App() {
         // times and send them back to pick again, so they cannot retry into
         // the same dead slot.
         setBookingData(prev => ({ ...prev, time: null }))
-        if (bookingData.date) generateTimeSlots(bookingData.date)
+        setAvailabilityVersion(v => v + 1)
         setStep(2)
       }
     } catch (error) {
@@ -727,9 +586,12 @@ function App() {
               </div>
               <h2>You're booked.</h2>
               <p className="success-lead">
-                Your session has been scheduled. A Google Calendar invite has been sent
-                to <strong>{bookingData.email}</strong> — reply to that email anytime, it's
-                the fastest way to reach me.
+                Your session has been scheduled.
+                {inviteSent && (
+                  <> A Google Calendar invite has been sent
+                  to <strong>{bookingData.email}</strong> — reply to that email anytime, it's
+                  the fastest way to reach me.</>
+                )}
               </p>
               <div className="booking-summary">
                 <SummaryItem label="Date & time"
@@ -744,7 +606,8 @@ function App() {
               </div>
               <p className="confirmation-note">
                 A confirmation email has been sent to {bookingData.email}
-                {bookingData.meetingType === 'google-meet' && ' with the Google Meet link'}.
+                {hasMeetLink && ' with the Google Meet link'}.
+                {bookingData.meetingType === 'google-meet' && !hasMeetLink && ' The video link will follow separately.'}
               </p>
               {manageToken && (
                 <p className="confirmation-note">
@@ -770,6 +633,8 @@ function App() {
           {step === 1 && (
             <Step1
               meetingTypes={meetingTypes}
+              typesLoaded={typesLoaded}
+              typesFailed={typesFailed}
               lockedType={lockedType}
               schools={schools}
               bookingData={bookingData}
@@ -791,11 +656,13 @@ function App() {
               isCustomLocation={isCustomLocation}
               selectedMeetingType={selectedMeetingType}
               availableSlots={availableSlots}
+              loadingSlots={loadingSlots}
               loadingDays={loadingDays}
               handleDateSelect={handleDateSelect}
               handleTimeSelect={handleTimeSelect}
               isDateDisabled={isDateDisabled}
-              handleMonthChange={handleMonthChange}
+              calendarMonth={calendarMonth}
+              setCalendarMonth={setCalendarMonth}
               handleBack={handleBack}
               handleNext={handleNext}
               showBack={!lockedSkipsChooser}
@@ -803,7 +670,7 @@ function App() {
               advanceBookingDays={siteConfig.maxAdvanceDays}
               timezone={timezone}
               setTimezone={setTimezone}
-              submitError={submitError}
+              errorMessage={submitError || availabilityError}
             />
           )}
 
@@ -841,13 +708,23 @@ function App() {
 
 /* ── Step 1: Meeting type + location ────────────────────────────────────── */
 function Step1({
-  meetingTypes, lockedType, schools, bookingData, selectedMeetingType, isCustomLocation, siteConfig,
+  meetingTypes, typesLoaded, typesFailed, lockedType, schools, bookingData, selectedMeetingType, isCustomLocation, siteConfig,
   handleMeetingTypeSelect, handleLocationSelect, handleCustomLocationChange,
   handleNext, canProceedFromStep2
 }) {
   return (
     <div className="form-section">
       <h2>{lockedType ? 'Where would you like to meet?' : 'How would you like to meet?'}</h2>
+
+      {!typesLoaded && <p>Loading…</p>}
+      {typesFailed && (
+        <div className="message error" role="alert">Could not load the booking options. Please refresh the page to try again.</div>
+      )}
+      {typesLoaded && !typesFailed && !lockedType && meetingTypes.length === 0 && (
+        <div className="empty-state">
+          <p>Online booking is closed at the moment.</p>
+        </div>
+      )}
 
       <div className="meeting-options">
         {(lockedType ? [] : meetingTypes).map(mt => (
@@ -945,16 +822,16 @@ function Step1({
 /* ── Step 2: Date & time ────────────────────────────────────────────────── */
 function Step2({
   bookingData, selectedSchool, isCustomLocation, selectedMeetingType,
-  availableSlots, loadingDays, handleDateSelect, handleTimeSelect,
-  isDateDisabled, handleMonthChange, handleBack, handleNext,
+  availableSlots, loadingSlots, loadingDays, handleDateSelect, handleTimeSelect,
+  isDateDisabled, calendarMonth, setCalendarMonth, handleBack, handleNext,
   showBack = true, canProceedFromStep1, advanceBookingDays, timezone, setTimezone,
-  submitError
+  errorMessage
 }) {
   return (
     <div className="form-section">
       <h2>When works for you?</h2>
 
-      {submitError && <div className="message error" role="alert">{submitError}</div>}
+      {errorMessage && <div className="message error" role="alert">{errorMessage}</div>}
 
       {selectedSchool && (
         <div className="selected-school-chip">
@@ -991,7 +868,8 @@ function Step2({
             value={bookingData.date}
             onChange={handleDateSelect}
             isDateDisabled={isDateDisabled}
-            onMonthChange={handleMonthChange}
+            view={calendarMonth}
+            onViewChange={setCalendarMonth}
             maxAdvanceDays={advanceBookingDays}
             loading={loadingDays}
           />
@@ -1017,6 +895,8 @@ function Step2({
           </div>
           {!bookingData.date ? (
             <div className="time-slots-empty">Select a date to see available times.</div>
+          ) : loadingSlots ? (
+            <div className="time-slots-empty">Loading times…</div>
           ) : availableSlots.length === 0 ? (
             <div className="time-slots-empty">No available time slots on this date. Please select another date.</div>
           ) : (

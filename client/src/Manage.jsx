@@ -30,6 +30,7 @@ export default function Manage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [businessName, setBusinessName] = useState('')
+  const [maxAdvanceDays, setMaxAdvanceDays] = useState()
 
   const load = async () => {
     setLoading(true)
@@ -53,6 +54,7 @@ export default function Manage() {
     fetch('/api/config').then(r => r.ok ? r.json() : null).then(d => {
       if (d?.themeColor) applyTheme(d.themeColor)
       if (d?.businessName) setBusinessName(d.businessName)
+      if (d?.maxAdvanceDays) setMaxAdvanceDays(d.maxAdvanceDays)
     }).catch(() => {})
     load()
   }, [token])
@@ -72,8 +74,9 @@ export default function Manage() {
     setError('')
     try {
       const res = await fetch(`/api/manage/${token}/cancel`, { method: 'POST' })
+      const data = await res.json().catch(() => ({}))
       if (res.ok) load()
-      else setError('Could not cancel the booking. Please try again.')
+      else setError(data.error || 'Could not cancel the booking. Please try again.')
     } catch {
       setError('Something went wrong. Please try again.')
     } finally {
@@ -129,7 +132,7 @@ export default function Manage() {
                 <>
                   <h2>Pick a new time</h2>
                   <p className="field-hint">Currently scheduled for {fmt(booking)}.</p>
-                  <Scheduler params={params} onPick={handleReschedulePick} busy={busy} timezone={booking.timezone} />
+                  <Scheduler params={params} onPick={handleReschedulePick} busy={busy} timezone={booking.timezone} maxAdvanceDays={maxAdvanceDays} />
                   <div className="button-group">
                     <button className="btn btn-ghost" onClick={() => setMode('view')} disabled={busy}>Back</button>
                   </div>
@@ -145,10 +148,14 @@ export default function Manage() {
                     {booking.guests?.length > 0 && <div className="summary-item"><span className="summary-label">Also invited</span><span className="summary-value">{booking.guests.join(', ')}</span></div>}
                     {booking.meetLink && <div className="summary-item"><span className="summary-label">Meet link</span><span className="summary-value"><a href={booking.meetLink} target="_blank" rel="noopener noreferrer">Join</a></span></div>}
                   </div>
-                  <div className="button-group">
-                    <button className="btn btn-primary" onClick={() => setMode('reschedule')} disabled={busy}>Reschedule</button>
-                    <button className="btn btn-danger" onClick={handleCancel} disabled={busy}>Cancel session</button>
-                  </div>
+                  {new Date(booking.time) <= new Date() ? (
+                    <p className="field-hint">This session has already taken place.</p>
+                  ) : (
+                    <div className="button-group">
+                      <button className="btn btn-primary" onClick={() => setMode('reschedule')} disabled={busy}>Reschedule</button>
+                      <button className="btn btn-danger" onClick={handleCancel} disabled={busy}>Cancel session</button>
+                    </div>
+                  )}
                 </>
               )}
             </div>

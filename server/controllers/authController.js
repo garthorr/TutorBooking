@@ -68,6 +68,9 @@ export const verifyAdmin = (req, res) => {
   res.json({ ok: true });
 };
 
+// Returns the Google consent URL for the admin panel to send the browser to.
+// Behind admin login: whoever completes this flow has their calendar connected
+// as the tutor's, so the state token must only ever be handed to the admin.
 export const initiateGoogleOAuth = (req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
     return res.status(500).json({
@@ -87,7 +90,7 @@ export const initiateGoogleOAuth = (req, res) => {
     prompt: 'consent',
     state
   });
-  res.redirect(authUrl);
+  res.json({ url: authUrl });
 };
 
 export const googleOAuthCallback = async (req, res) => {

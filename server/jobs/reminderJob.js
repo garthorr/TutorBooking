@@ -4,7 +4,7 @@ import { isSmsEnabled, sendSms, smsReminderBody, normalizeUsPhone } from '../ser
 import { loadReminderConfig, leadLabel } from '../services/reminderConfig.js';
 import { decideSyncAction, fetchEvent } from '../services/calendarSync.js';
 import { getCalendar } from '../services/googleClient.js';
-import { loadCalendarConfig } from '../calendarStorage.js';
+import { bookingCalendarId } from '../calendarStorage.js';
 
 const MINUTE_MS = 60 * 1000;
 const POLL_MS = 5 * 60 * 1000;
@@ -94,8 +94,7 @@ async function isStillOn(booking, config, now) {
   if (!calendar || !fresh.calendar_event_id) return true;
 
   try {
-    const { bookingCalendar } = loadCalendarConfig();
-    const event = await fetchEvent(calendar, bookingCalendar || 'primary', fresh.calendar_event_id);
+    const event = await fetchEvent(calendar, bookingCalendarId(fresh), fresh.calendar_event_id);
     // Reuse the sync job's own definition of "still happening" rather than
     // writing a second one that can drift. A reschedule skips too: the sync job
     // will shortly rewrite the booking's time, and because updateBookingSchedule

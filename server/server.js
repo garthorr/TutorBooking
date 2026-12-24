@@ -20,6 +20,11 @@ checkSecrets();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Emails and texts are sent in the background, with nobody waiting on the result.
+// Node stops the whole server when one of those fails unexpectedly; log it and
+// keep serving instead.
+process.on('unhandledRejection', err => console.error('[background] task failed:', err));
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 

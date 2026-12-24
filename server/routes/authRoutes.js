@@ -40,7 +40,7 @@ router.post('/admin/login', loginLimiter, login);
 router.post('/admin/change-password', adminAuth, changePassword);
 router.get('/admin/verify', adminAuth, verifyAdmin);
 
-router.get('/google', initiateGoogleOAuth);
+router.post('/google', adminAuth, initiateGoogleOAuth);
 router.get('/google/callback', googleOAuthCallback);
 router.get('/status', adminAuth, getOAuthStatus);
 router.get('/test', adminAuth, testCalendarConnection);

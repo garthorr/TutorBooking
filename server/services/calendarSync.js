@@ -1,6 +1,6 @@
 import dbService from './dbService.js';
 import { getCalendar } from './googleClient.js';
-import { loadCalendarConfig } from '../calendarStorage.js';
+import { bookingCalendarId } from '../calendarStorage.js';
 import { sendCancellation, sendReschedule } from './emailService.js';
 
 const TIMEZONE = process.env.TIMEZONE || 'America/Chicago';
@@ -42,7 +42,10 @@ export function decideSyncAction(booking, event) {
   return { type: 'none' };
 }
 
-// Fetch a single event by id; returns null if it was deleted (404/410).
+// Fetch a single event by id. Google keeps returning a deleted event, marked
+// "cancelled", so 404 does not mean deleted: it means the event was never in
+// this calendar, e.g. because a different Google account is connected now. That
+// is thrown like any other failure, so nobody's session is cancelled over it.
 // Exported so the reminder job can re-check one booking against Google right
 // before it sends a text, without duplicating the deleted-event handling.
 export async function fetchEvent(calendar, calendarId, eventId) {
@@ -51,7 +54,7 @@ export async function fetchEvent(calendar, calendarId, eventId) {
     return res.data;
   } catch (error) {
     const code = error?.code || error?.response?.status;
-    if (code === 404 || code === 410) return null;
+    if (code === 410) return null;
     throw error;
   }
 }
@@ -125,9 +128,6 @@ export async function runCalendarSync() {
   const calendar = getCalendar();
   if (!calendar) return { checked: 0, cancelled: 0, rescheduled: 0 };
 
-  const { bookingCalendar } = loadCalendarConfig();
-  const calendarId = bookingCalendar || 'primary';
-
   // Only confirmed bookings in the future are worth reconciling.
   const bookings = dbService
     .getUpcomingConfirmed(new Date().toISOString())
@@ -136,9 +136,20 @@ export async function runCalendarSync() {
   let cancelled = 0;
   let rescheduled = 0;
 
-  let resolved;
+  // Look for each event in the calendar it was created in, which is not
+  // necessarily the one selected for new bookings now.
+  const byCalendar = new Map();
+  for (const booking of bookings) {
+    const calendarId = bookingCalendarId(booking);
+    if (!byCalendar.has(calendarId)) byCalendar.set(calendarId, []);
+    byCalendar.get(calendarId).push(booking);
+  }
+
+  const resolved = new Map();
   try {
-    resolved = await resolveBookingEvents(calendar, calendarId, bookings);
+    for (const [calendarId, group] of byCalendar) {
+      for (const [id, event] of await resolveBookingEvents(calendar, calendarId, group)) resolved.set(id, event);
+    }
   } catch (error) {
     console.error('[calendar-sync] could not resolve calendar events:', error.message);
     return { checked: 0, cancelled: 0, rescheduled: 0 };

@@ -15,3 +15,8 @@ export function loadCalendarConfig() {
 export function saveCalendarConfig(config) {
   return dbService.saveCalendarConfig(ADMIN_ID, config);
 }
+
+// The Google calendar a stored booking's event is in.
+export function bookingCalendarId(booking) {
+  return booking.calendar_id || loadCalendarConfig().bookingCalendar || 'primary';
+}

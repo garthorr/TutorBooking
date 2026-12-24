@@ -81,9 +81,9 @@ class DBService {
       INSERT INTO bookings (
         id, user_id, date, time, meeting_type, location, school_id,
         name, email, phone, notes, guest_emails, session_duration, calendar_event_id,
-        meet_link, status, manage_token, reminder_first_sent, reminder_second_sent,
+        calendar_id, meet_link, status, manage_token, reminder_first_sent, reminder_second_sent,
         client_timezone, sms_consent, sms_second_sent, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       b.id, userId, b.date, b.time, b.meetingType, b.location,
       // Non-school bookings (phone / Google Meet / "other location") have no
@@ -91,7 +91,7 @@ class DBService {
       b.schoolId && b.schoolId !== '__CUSTOM__' ? b.schoolId : null,
       b.name, b.email, b.phone ?? null, b.notes ?? null,
       serializeGuestEmails(b.guestEmails), b.sessionDuration || 60,
-      b.calendarEventId ?? null, b.meetLink ?? null, b.status || 'confirmed', b.manageToken || null,
+      b.calendarEventId ?? null, b.calendarId ?? null, b.meetLink ?? null, b.status || 'confirmed', b.manageToken || null,
       b.reminderFirstSent ? 1 : 0, b.reminderSecondSent ? 1 : 0,
       b.timezone || null,
       b.smsConsent ? 1 : 0, b.smsSecondSent ? 1 : 0,

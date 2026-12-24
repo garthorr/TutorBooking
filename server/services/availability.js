@@ -10,6 +10,17 @@
 // in tests) without caring about module-load order.
 const tz = () => process.env.TIMEZONE || 'America/Chicago';
 
+// Is this a timezone name that Intl can format with, e.g. "America/Chicago"?
+export function isValidTimezone(value) {
+  if (typeof value !== 'string' || !value) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // Build a Date for the given wall-clock hours/minutes on the calendar day of
 // `baseDate`, interpreted in TIMEZONE.
 export function tzDate(baseDate, hours, minutes) {
@@ -169,6 +180,8 @@ const NO_DRIVE_TIME = () => 0;
 function prepareEvents(events, schoolId, walkTime, getDriveTime) {
   const prepared = [];
   for (const event of events) {
+    // "Show as: Free" in Google Calendar: on the calendar, but not busy.
+    if (event.transparency === 'transparent') continue;
     let startMs, endMs;
     if (event.start.date) {
       // All-day event: start.date and end.date are YYYY-MM-DD. Noon UTC makes

@@ -55,7 +55,7 @@ function Admin() {
   const [tab, setTab] = useState('bookings')
   const [status, setStatus] = useState({
     connected: false,
-    hasStoredTokens: false,
+    hasTokens: false,
     hasRefreshToken: false,
     tokenExpiry: null,
     configured: false,
@@ -326,12 +326,19 @@ function Admin() {
     } catch { showMessage('Error removing logo', 'error') }
   }
 
-  const handleConnect = () => {
+  const handleConnect = async () => {
     if (!status.configured) {
       showMessage('Please configure GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in server/.env first', 'error')
       return
     }
-    window.location.href = '/auth/google'
+    try {
+      const res = await adminFetch('/auth/google', { method: 'POST' })
+      const data = await res.json()
+      if (res.ok) window.location.href = data.url
+      else showMessage(data.error || 'Could not start the Google connection', 'error')
+    } catch {
+      showMessage('Could not start the Google connection', 'error')
+    }
   }
 
   const handleTest = async () => {
@@ -479,8 +486,8 @@ function Admin() {
                 </div>
                 <div className="status-item">
                   <span className="status-label">Stored Tokens:</span>
-                  <span className={`status-badge ${status.hasStoredTokens ? 'success' : 'error'}`}>
-                    {status.hasStoredTokens ? '✓ Yes' : '✗ No'}
+                  <span className={`status-badge ${status.hasTokens ? 'success' : 'error'}`}>
+                    {status.hasTokens ? '✓ Yes' : '✗ No'}
                   </span>
                 </div>
                 <div className="status-item">
@@ -501,7 +508,7 @@ function Admin() {
                 )}
               </div>
 
-              {status.hasStoredTokens && !status.hasRefreshToken && (
+              {status.hasTokens && !status.hasRefreshToken && (
                 <div className="info-box" style={{ marginTop: '1rem', borderColor: '#f59e0b', background: '#fffbeb' }}>
                   <strong>No refresh token found.</strong> Calendar access will stop working once the
                   current access token expires (within ~1 hour). Click <em>Reconnect Google Calendar</em> below

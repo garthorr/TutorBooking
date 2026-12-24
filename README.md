@@ -23,7 +23,11 @@ Designed for a scalable tutor/admin workflow:
   - Configurable "Other Location" session duration
 
 - **Availability engine**
-  - Pulls events from one or more Google calendars
+  - Pulls events from one or more Google calendars. Events shown as "Free" are
+    ignored; only "Busy" ones block time. Google makes new all-day events "Free",
+    so set a day off to "Busy"
+  - If a connected calendar cannot be read, the booking page says so and offers
+    no times, rather than risk booking over your own events
   - Applies drive-time buffers between school locations
   - Also applies them around sessions added to Google Calendar by hand: the
     event is matched to a school by its location or title, or else its address
@@ -32,7 +36,9 @@ Designed for a scalable tutor/admin workflow:
 
 - **Booking flow**
   - Student chooses meeting type, location (if needed), date/time, and contact info
-  - Event is created in the selected booking calendar with proper timezone
+  - Event is created in the selected booking calendar with proper timezone. If
+    Google refuses it, the booking is kept and marked "Not on Google Calendar" in
+    the admin panel, so you can add it by hand
   - Google Meet links generated automatically for online meetings
   - **Timezone-aware**: visitors pick/auto-detect their timezone and all slots,
     summaries, and emails are shown in it
@@ -53,7 +59,8 @@ Designed for a scalable tutor/admin workflow:
 
 - **Self-service manage links**
   - Every booking gets a private, token-scoped manage page (`/manage/:token`)
-  - Students can reschedule or cancel themselves — no login required
+  - Students can reschedule or cancel themselves until the session starts — no
+    login required
   - The link is included in confirmation/reschedule/reminder emails, and in the
     calendar invite's description so invited guests can use it too
 
@@ -68,6 +75,8 @@ Designed for a scalable tutor/admin workflow:
   - A background job (5-min interval) reconciles the other direction: events
     deleted or moved directly in Google Calendar are reflected back into the
     app's database (and the student is notified by email)
+  - Each booking remembers which calendar its event is in, so changing the
+    booking calendar only affects new bookings
 
 - **Abuse protection on the public booking endpoint**
   - Rate limiting plus optional CAPTCHA (Cloudflare Turnstile or hCaptcha)
@@ -87,8 +96,10 @@ Designed for a scalable tutor/admin workflow:
   - Server-side validation for all inputs (availability and booking payloads)
   - Rate limiting on availability checks (90/min) and bookings (12/15min)
   - CORS whitelisting for production domains
-  - HTTP security headers via helmet (CSP, X-Frame-Options, etc.)
-  - OAuth CSRF protection with time-limited state tokens
+  - HTTP security headers via helmet (CSP, X-Frame-Options, etc.). The booking
+    and manage pages can be embedded on other sites; `/admin` cannot
+  - Google Calendar can only be connected by a logged-in admin, with
+    time-limited OAuth state tokens
   - Error message sanitization (no sensitive details leaked to clients)
 
 ---

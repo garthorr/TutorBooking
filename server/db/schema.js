@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS bookings (
   guest_emails TEXT, -- JSON string array of extra attendee emails
   session_duration INTEGER NOT NULL,
   calendar_event_id TEXT,
+  -- The Google calendar the event was sent to. Set with no calendar_event_id when
+  -- Google refused the event, so the admin panel can flag it.
+  calendar_id TEXT,
   meet_link TEXT,
   status TEXT DEFAULT 'confirmed',
   manage_token TEXT,

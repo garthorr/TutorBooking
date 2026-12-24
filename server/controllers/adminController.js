@@ -5,7 +5,6 @@ import { loadCalendarConfig, saveCalendarConfig } from '../calendarStorage.js';
 import { getCaptchaConfig } from '../services/captchaService.js';
 import { isSmsEnabled } from '../services/smsService.js';
 import { normalizeAvailability } from '../services/availability.js';
-import { CUSTOM_LOCATION_AVAILABILITY } from '../customLocationConfig.js';
 import { clampLead, normalizeLeads, DEFAULT_REMINDERS, loadSmsChannels } from '../services/reminderConfig.js';
 import { isEmailEnabled } from '../services/emailService.js';
 
@@ -29,9 +28,6 @@ export const getConfig = (req, res) => {
     themeColor: settings.theme_color,
     businessName: settings.business_name,
     businessDescription: settings.business_description,
-    // The booking page uses this for "Other location" slots. Serving it keeps
-    // the times offered identical to the times the server will accept.
-    customLocationAvailability: CUSTOM_LOCATION_AVAILABILITY,
     // Lets the public booking form know whether/how to render a CAPTCHA widget.
     captcha: getCaptchaConfig(),
     // Which texts the student would actually get, so the opt-in box is only

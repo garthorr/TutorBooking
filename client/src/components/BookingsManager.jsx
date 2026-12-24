@@ -46,22 +46,10 @@ export default function BookingsManager({ smsEnabled = false }) {
   const needsLocation = Boolean(draftType?.requiresSchool)
   const CUSTOM = '__CUSTOM__'
 
-  // The same shape the Scheduler expects elsewhere.
-  const draftParams = !draftType ? null
-    : !needsLocation
-      ? { schoolId: '', sessionDuration: draftType.sessionDuration || 60, availabilityBlocks: draftType.availability || {},
-          availableDates: draftType.availableDates || null, unavailableDates: draftType.unavailableDates || null,
-          meetingType: draftType.id }
-    : draft.schoolId === CUSTOM
-      ? { schoolId: 'custom', sessionDuration: 60, meetingType: draft.meetingType,
-          availabilityBlocks: { 1: [{ start: '09:00', end: '17:00' }], 2: [{ start: '09:00', end: '17:00' }],
-            3: [{ start: '09:00', end: '17:00' }], 4: [{ start: '09:00', end: '17:00' }], 5: [{ start: '09:00', end: '17:00' }] },
-          availableDates: null, unavailableDates: null }
-    : draftSchool
-      ? { schoolId: draftSchool.id, sessionDuration: draftSchool.sessionDuration || 60,
-          availabilityBlocks: draftSchool.availability || {}, availableDates: null, unavailableDates: null,
-          meetingType: draft.meetingType }
-      : null
+  // What the slot picker is choosing a time for, once enough has been picked.
+  const draftParams = draftType && (!needsLocation || draft.schoolId)
+    ? { meetingType: draft.meetingType, schoolId: draft.schoolId }
+    : null
 
   const guestsValid = draft.guests.every(g => !g.trim() || EMAIL_RE.test(g.trim()))
   const draftReady = Boolean(draftType && draft.name.trim() && EMAIL_RE.test(draft.email) && guestsValid
@@ -90,7 +78,8 @@ export default function BookingsManager({ smsEnabled = false }) {
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok) {
-        flash('Booking created. The student has been emailed and the event added to your calendar.')
+        if (data.calendarFailed) flash('Booking saved, but Google Calendar did not accept it. Please add it to your calendar by hand.', 'error')
+        else flash('Booking created. The student has been emailed and the event added to your calendar.')
         setCreating(false); resetDraft(); load()
       } else {
         flash(data.error || 'Failed to create the booking.', 'error')
@@ -267,6 +256,11 @@ export default function BookingsManager({ smsEnabled = false }) {
               <span data-label="Location">{b.location || '—'}</span>
               <span data-label="Status">
                 <span className={`booking-status status-${b.status || 'confirmed'}`}>{b.status || 'confirmed'}</span>
+                {b.status !== 'cancelled' && b.calendar_id && !b.calendar_event_id && (
+                  <span className="booking-not-synced" title="Google Calendar did not accept this booking. Please add it to your calendar by hand.">
+                    Not on Google Calendar
+                  </span>
+                )}
               </span>
               <span data-label="Actions" className="bookings-actions">
                 {b.status !== 'cancelled' && (
@@ -410,7 +404,7 @@ export default function BookingsManager({ smsEnabled = false }) {
               <button className="btn btn-ghost btn-sm" onClick={() => setRescheduling(null)} disabled={actionBusy}>✕</button>
             </div>
             <p className="field-hint">Currently {fmtDateTime(rescheduling.booking)}</p>
-            <Scheduler params={rescheduling.params} onPick={handleReschedulePick} busy={actionBusy} />
+            <Scheduler params={rescheduling.params} onPick={handleReschedulePick} busy={actionBusy} admin />
           </div>
         </div>
       )}

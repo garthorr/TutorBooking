@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer';
 import dbService from './dbService.js';
 import { parseGuestEmails } from './guests.js';
+import { isValidTimezone } from './availability.js';
 
 /*
  * Optional transactional email. Entirely no-op unless SMTP is configured via
@@ -66,6 +67,13 @@ export function manageUrl(token) {
   return `${base}/manage/${token}`;
 }
 
+// The timezone to show times in: the client's, then the server default. The
+// client's is only used if it is a real one, because Intl throws on anything
+// else and these run in the background, where that would stop the server.
+function displayZone(tz) {
+  return isValidTimezone(tz) ? tz : TIMEZONE;
+}
+
 /*
  * Just the clock time — "3:00 PM CDT" — for the reminder text, where
  * formatWhen's full date would eat most of a 160-character SMS segment. Same
@@ -76,7 +84,7 @@ export function formatTime(timeISO, tz) {
   if (isNaN(d.getTime())) return timeISO;
   return new Intl.DateTimeFormat('en-US', {
     hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    timeZone: tz || TIMEZONE
+    timeZone: displayZone(tz)
   }).format(d);
 }
 
@@ -89,7 +97,7 @@ export function formatShortDate(timeISO, tz) {
   if (isNaN(d.getTime())) return timeISO;
   return new Intl.DateTimeFormat('en-US', {
     weekday: 'short', month: 'short', day: 'numeric',
-    timeZone: tz || TIMEZONE
+    timeZone: displayZone(tz)
   }).format(d);
 }
 
@@ -99,7 +107,7 @@ function formatWhen(timeISO, tz) {
   return new Intl.DateTimeFormat('en-US', {
     weekday: 'long', month: 'long', day: 'numeric', year: 'numeric',
     hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-    timeZone: tz || TIMEZONE
+    timeZone: displayZone(tz)
   }).format(d);
 }
 
@@ -192,7 +200,7 @@ function adminRecipient() {
   return process.env.ADMIN_EMAIL || process.env.EMAIL_FROM || process.env.SMTP_USER || null;
 }
 
-export async function notifyAdminOfBooking(booking, { createdBy = 'public' } = {}) {
+export async function notifyAdminOfBooking(booking, { createdBy = 'public', calendarFailed = false } = {}) {
   const to = adminRecipient();
   if (!to) return;
   const b = normalize(booking);
@@ -213,6 +221,7 @@ export async function notifyAdminOfBooking(booking, { createdBy = 'public' } = {
   await send(to, `${imminent ? '⚠ Soon — ' : ''}New booking: ${b.name}, ${formatWhen(b.timeISO, null)}`,
     layout('New booking',
       (imminent ? '<p style="color:#b3322a"><strong>This session starts within the next few hours.</strong></p>' : '') +
+      (calendarFailed ? '<p style="color:#b3322a"><strong>Google Calendar did not accept this booking.</strong> It is saved in the app, but it is not on your calendar and no invite was sent. Please add it by hand.</p>' : '') +
       `<table style="border-collapse:collapse;width:100%">${rows.map(([k, v]) =>
         `<tr><td style="padding:6px 12px 6px 0;color:#64748b;vertical-align:top">${k}</td><td style="padding:6px 0">${v}</td></tr>`
       ).join('')}</table>`));

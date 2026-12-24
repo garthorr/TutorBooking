@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import dbService from '../services/dbService.js';
 import { loadSchools } from '../schoolsStorage.js';
 import { createTravelResolver, eventPlace, addressPlace } from '../services/travelTimes.js';
-import { loadCalendarConfig } from '../calendarStorage.js';
+import { loadCalendarConfig, bookingCalendarId } from '../calendarStorage.js';
 import { loadMeetingTypes } from '../meetingTypesStorage.js';
 import { CUSTOM_LOCATION_AVAILABILITY, CUSTOM_LOCATION_ID } from '../customLocationConfig.js';
 import { addBooking as addBookingToDisk, loadBookings } from '../bookingsStorage.js';
@@ -14,12 +14,14 @@ import {
   sendBookingRescheduleSms, sendBookingCancellationSms
 } from '../services/smsService.js';
 import { getCalendar } from '../services/googleClient.js';
+import { withBookingLock } from '../services/bookingLock.js';
 import { loadReminderConfig, loadSmsChannels } from '../services/reminderConfig.js';
 import {
   tzDate,
   toDateStr,
   dayOfWeekFromStr,
   isDateInOverrides,
+  isValidTimezone,
   getAvailableSlotsForDay
 } from '../services/availability.js';
 
@@ -34,23 +36,62 @@ const ADMIN_ID = 1;
 // slot is being listed or booked.
 const CUSTOM_DRIVE_TIME_ID = 'custom';
 
+// Google Calendar is connected but did not do what was asked. The message is
+// shown to the person booking.
+class CalendarUnavailableError extends Error {}
+
+// Answer a failed request: 503 and a reason when Google Calendar is the cause,
+// otherwise 500 and a generic message.
+function sendFailure(res, error, message) {
+  if (error instanceof CalendarUnavailableError) return res.status(503).json({ error: error.message });
+  console.error(`${message}:`, error);
+  return res.status(500).json({ error: message });
+}
+
+async function listEvents(calendar, calendarId, timeMin, timeMax) {
+  const events = [];
+  let pageToken;
+  do {
+    const { data } = await calendar.events.list({
+      calendarId,
+      timeMin: timeMin.toISOString(),
+      timeMax: timeMax.toISOString(),
+      singleEvents: true,
+      orderBy: 'startTime',
+      maxResults: 2500,
+      pageToken
+    });
+    events.push(...(data.items || []));
+    pageToken = data.nextPageToken;
+  } while (pageToken);
+  return events;
+}
+
+// The tutor's Google events, or [] when no calendar is connected. When one is
+// connected but cannot be read this throws rather than returning []: "could not
+// check" must not look the same as "nothing on", or the tutor gets booked over
+// their own appointments.
 async function fetchEventsForPeriod(timeMin, timeMax) {
   const calendar = getCalendar();
   if (!calendar) return [];
   const { checkCalendars } = loadCalendarConfig();
   const ids = checkCalendars.length > 0 ? checkCalendars : ['primary'];
-  const results = await Promise.all(
-    ids.map(calId =>
-      calendar.events.list({
-        calendarId: calId,
-        timeMin: timeMin.toISOString(),
-        timeMax: timeMax.toISOString(),
-        singleEvents: true,
-        orderBy: 'startTime'
-      }).then(r => r.data.items || []).catch(() => [])
-    )
-  );
+  const results = await Promise.all(ids.map(async calId => {
+    try {
+      return await listEvents(calendar, calId, timeMin, timeMax);
+    } catch (error) {
+      console.error(`[calendar] could not read calendar "${calId}":`, error.message);
+      // This calendar no longer exists, so there is nothing in it to clash with.
+      // Failing here would close the booking page for good.
+      if (googleErrorCode(error) === 404) return [];
+      throw new CalendarUnavailableError('The calendar can\u2019t be checked right now. Please try again in a few minutes.');
+    }
+  }));
   return tagEventPlaces(results.flat());
+}
+
+function googleErrorCode(error) {
+  return Number(error?.code || error?.response?.status);
 }
 
 // Travel buffers are keyed on an event's schoolId, which only the app's own
@@ -84,21 +125,16 @@ function tagEventPlaces(events) {
  *
  * Admin-initiated bookings pass bypass=true: the rule exists to stop the tutor
  * being ambushed, and the tutor booking someone in themselves is not an ambush.
+ *
+ * `noticeMinutes` is the meeting type's own notice, which overrides the global
+ * one: a phone call is worth taking at short notice even when a school visit is
+ * not. null means inherit.
  */
 function earliestBookableStart(bypass = false, noticeMinutes = null) {
   const now = Date.now();
   if (bypass) return new Date(now);
   const minutes = noticeMinutes ?? dbService.getSettings(ADMIN_ID)?.minimum_notice_minutes ?? 120;
   return new Date(now + Math.max(0, minutes) * 60 * 1000);
-}
-
-// A meeting type may override the global notice — a phone call is worth taking
-// at short notice even when a school visit is not. null means inherit.
-// Resolved from the stored type by id, never from a value the client sends.
-function noticeForMeetingType(meetingTypeId) {
-  if (!meetingTypeId) return null;
-  const mt = loadMeetingTypes().find(t => t.id === meetingTypeId);
-  return mt?.minimumNoticeMinutes ?? null;
 }
 
 /*
@@ -118,11 +154,9 @@ function latestBookableStart(bypass = false) {
 // The app's own confirmed bookings, shaped like Google Calendar events so the
 // same conflict logic covers both.
 //
-// Google Calendar alone is not a safe source of truth here: fetchEventsForPeriod
-// returns [] when no calendar is connected AND when the Calendar API call fails,
-// so relying on it alone means every slot looks free — and the same slot can be
-// booked over and over — before a calendar is linked, after tokens expire, or
-// during a Google outage.
+// Google Calendar alone is not a safe source of truth here: with no calendar
+// connected, or for a booking Google refused to add, it would leave every slot
+// looking free and the same one could be booked over and over.
 function bookingsAsEvents(timeMin, timeMax, excludeBookingId = null) {
   // Pad the window so bookings stored in a non-UTC ISO format are still caught;
   // hasSchedulingConflict does the precise overlap maths on parsed dates.
@@ -152,50 +186,65 @@ function bookingsAsEvents(timeMin, timeMax, excludeBookingId = null) {
 }
 
 // Google Calendar events plus the app's own bookings for the same window.
-async function fetchBusyForPeriod(timeMin, timeMax, excludeBookingId = null) {
+// `exclude` names a booking being moved ({ bookingId, eventId }), so that it does
+// not get in its own way.
+async function fetchBusyForPeriod(timeMin, timeMax, exclude = {}) {
   const events = await fetchEventsForPeriod(timeMin, timeMax);
-  return events.concat(bookingsAsEvents(timeMin, timeMax, excludeBookingId));
+  return events
+    .filter(e => !exclude.eventId || e.id !== exclude.eventId)
+    .concat(bookingsAsEvents(timeMin, timeMax, exclude.bookingId || null));
 }
 
-async function handleAvailability(req, res, bypassNotice = false) {
+// Every open slot on one day (YYYY-MM-DD) under `cfg`. Both the times shown and
+// the check on a submitted time come from here, so they cannot disagree.
+async function slotsForDate(cfg, dateStr, exclude = {}, bypassNotice = false) {
+  if (isDateInOverrides(dateStr, cfg.unavailableDates)) return [];
+  if (cfg.availableDates?.length > 0 && !isDateInOverrides(dateStr, cfg.availableDates)) return [];
+
+  const blocks = cfg.weeklyAvailability[dayOfWeekFromStr(dateStr)] || [];
+  if (blocks.length === 0) return [];
+
+  // Noon UTC makes tzDate resolve the right calendar day in TIMEZONE.
+  const noonUTC = new Date(dateStr + 'T12:00:00.000Z');
+  const events = await fetchBusyForPeriod(tzDate(noonUTC, 0, 0), tzDate(noonUTC, 23, 59), exclude);
+  const walkTime = dbService.getSettings(ADMIN_ID)?.walk_time ?? 5;
+  const getDriveTime = await createTravelResolver(events, cfg.schoolId);
+  return getAvailableSlotsForDay(
+    noonUTC, blocks, cfg.sessionDuration, events, cfg.schoolId, walkTime, getDriveTime,
+    earliestBookableStart(bypassNotice, cfg.minimumNoticeMinutes), latestBookableStart(bypassNotice)
+  );
+}
+
+/*
+ * Whose hours to show: { config, exclude } or { error }.
+ *
+ * The request only says what is being booked, by id. The hours, session length
+ * and blocked dates come from the stored settings, because a page that could
+ * send its own hours could ask for midnight to midnight and read off exactly
+ * when the tutor is busy.
+ *
+ * Moving an existing booking is asked for by its manage token, or in the admin
+ * panel by its id.
+ */
+function availabilityRequest(body, isAdmin) {
+  const moving = body.manageToken || (isAdmin && body.bookingId);
+  if (!moving) return resolveBookingConfig(body.meetingType, body.schoolId);
+
+  const booking = body.manageToken
+    ? dbService.getBookingByToken(String(body.manageToken))
+    : dbService.getBookingById(ADMIN_ID, String(body.bookingId));
+  if (!booking) return { error: 'Booking not found' };
+  return { config: getRescheduleConfig(booking), exclude: ownEvent(booking) };
+}
+
+async function handleAvailability(req, res, isAdmin = false) {
   try {
-    const { date, schoolId, sessionDuration, availabilityBlocks, availableDates, unavailableDates, meetingType } = req.body;
-    // The client sends only the id; the notice value is read from the stored
-    // meeting type, so it cannot be widened by a crafted request.
-    const notice = noticeForMeetingType(meetingType);
+    const { config, exclude, error } = availabilityRequest(req.body, isAdmin);
+    if (error) return res.status(400).json({ error });
     // date is expected to be YYYY-MM-DD
-    const tzDateStr = date;
-
-    // Check unavailable dates override
-    if (isDateInOverrides(tzDateStr, unavailableDates)) {
-      return res.json({ slots: [] });
-    }
-
-    // Check available dates override (if present, must be in it)
-    if (availableDates && availableDates.length > 0) {
-      if (!isDateInOverrides(tzDateStr, availableDates)) {
-        return res.json({ slots: [] });
-      }
-    }
-
-    const dayOfWeek = dayOfWeekFromStr(tzDateStr);
-    let blocks = availabilityBlocks;
-    if (!blocks) {
-      const schools = loadSchools();
-      const school = schools.find(s => s.id === schoolId);
-      blocks = school?.availability?.[dayOfWeek] || [];
-    }
-    // Fetch events for the full TIMEZONE calendar day
-    const noonUTC = new Date(tzDateStr + 'T12:00:00.000Z');
-    const timeMin = tzDate(noonUTC, 0, 0);
-    const timeMax = tzDate(noonUTC, 23, 59);
-    const events = await fetchBusyForPeriod(timeMin, timeMax);
-    const walkTime = dbService.getSettings(1)?.walk_time ?? 5;
-    const getDriveTime = await createTravelResolver(events, schoolId);
-    const slots = getAvailableSlotsForDay(noonUTC, blocks, sessionDuration, events, schoolId, walkTime, getDriveTime, earliestBookableStart(bypassNotice, notice), latestBookableStart(bypassNotice));
-    res.json({ slots });
+    res.json({ slots: await slotsForDate(config, req.body.date, exclude, isAdmin) });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch availability' });
+    sendFailure(res, error, 'Failed to fetch availability');
   }
 }
 
@@ -204,16 +253,12 @@ export const getAvailability = (req, res) => handleAvailability(req, res);
 // admin is allowed to book into.
 export const getAvailabilityAsAdmin = (req, res) => handleAvailability(req, res, true);
 
-async function handleAvailableDays(req, res, bypassNotice = false) {
+async function handleAvailableDays(req, res, isAdmin = false) {
   try {
-    const { year, month, schoolId, sessionDuration, availabilityBlocks, availableDates: mtAvailableDates, unavailableDates: mtUnavailableDates, meetingType } = req.body;
-    const notice = noticeForMeetingType(meetingType);
-    let availability = availabilityBlocks;
-    if (!availability) {
-      const schools = loadSchools();
-      const school = schools.find(s => s.id === schoolId);
-      availability = school?.availability || {};
-    }
+    const { year, month } = req.body;
+    const { config, exclude, error } = availabilityRequest(req.body, isAdmin);
+    if (error) return res.status(400).json({ error });
+    const { schoolId, sessionDuration, weeklyAvailability } = config;
 
     const daysInMonth = new Date(year, month + 1, 0).getDate();
 
@@ -225,12 +270,12 @@ async function handleAvailableDays(req, res, bypassNotice = false) {
 
     const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: TIMEZONE });
     const availableDates = [];
-    const allEvents = await fetchBusyForPeriod(timeMin, timeMax);
+    const allEvents = await fetchBusyForPeriod(timeMin, timeMax, exclude);
     const walkTime = dbService.getSettings(1)?.walk_time ?? 5;
     // One drive-time resolver for the whole month, not one per day.
     const getDriveTime = await createTravelResolver(allEvents, schoolId);
-    const now = earliestBookableStart(bypassNotice, notice);
-    const latest = latestBookableStart(bypassNotice);
+    const now = earliestBookableStart(isAdmin, config.minimumNoticeMinutes);
+    const latest = latestBookableStart(isAdmin);
     const latestDateStr = latest ? latest.toLocaleDateString('en-CA', { timeZone: TIMEZONE }) : null;
     // Working out which calendar day a timed event falls on costs a timezone
     // conversion, so do it once per event and bucket by day. Re-deriving it for
@@ -249,18 +294,11 @@ async function handleAvailableDays(req, res, bypassNotice = false) {
       if (dateStr < todayStr) continue;
       if (latestDateStr && dateStr > latestDateStr) break;
 
-      if (isDateInOverrides(dateStr, mtUnavailableDates)) continue;
-      if (mtAvailableDates && mtAvailableDates.length > 0) {
-        if (!isDateInOverrides(dateStr, mtAvailableDates)) continue;
-      }
+      if (isDateInOverrides(dateStr, config.unavailableDates)) continue;
+      if (config.availableDates?.length > 0 && !isDateInOverrides(dateStr, config.availableDates)) continue;
 
       const dayOfWeek = dayOfWeekFromStr(dateStr);
-      let blocks = availability[dayOfWeek] || [];
-
-      // If this date is explicitly ALLOWED but has no weekly blocks,
-      // and we have mtAvailableDates, it might be blocking.
-      // However, usually overrides should define blocks too if they want specific times.
-      // But let's check if blocks is empty.
+      const blocks = weeklyAvailability[dayOfWeek] || [];
       if (blocks.length === 0) continue;
 
       // Use noon UTC so tzDate always resolves to the correct TIMEZONE calendar day
@@ -276,7 +314,7 @@ async function handleAvailableDays(req, res, bypassNotice = false) {
     }
     res.json({ availableDates });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch available days' });
+    sendFailure(res, error, 'Failed to fetch available days');
   }
 }
 
@@ -315,10 +353,10 @@ function resolveBookingConfig(meetingTypeId, schoolId) {
         schoolId: school.id,
         sessionDuration: school.sessionDuration || 60,
         weeklyAvailability: school.availability || {},
-        availableDates: null,
-        unavailableDates: null,
-        // The schedule comes from the school, but the notice is a property of
-        // how you are meeting, so it still comes from the meeting type.
+        // The weekly schedule comes from the school, but the dates and the notice
+        // are set on the meeting type, so they still come from there.
+        availableDates: mt.availableDates || null,
+        unavailableDates: mt.unavailableDates || null,
         minimumNoticeMinutes: mt.minimumNoticeMinutes ?? null
       }
     };
@@ -330,41 +368,22 @@ function resolveBookingConfig(meetingTypeId, schoolId) {
       schoolId: CUSTOM_DRIVE_TIME_ID,
       sessionDuration: dbService.getSettings(ADMIN_ID)?.custom_location_duration || 60,
       weeklyAvailability: CUSTOM_LOCATION_AVAILABILITY,
-      availableDates: null,
-      unavailableDates: null,
+      availableDates: mt.availableDates || null,
+      unavailableDates: mt.unavailableDates || null,
       minimumNoticeMinutes: mt.minimumNoticeMinutes ?? null
     }
   };
 }
 
-// Is `startISO` a slot we would actually have offered under `cfg`? Regenerates
-// the day's slots with the same logic that built them for the client and
-// requires an exact match, which rejects times outside the weekly blocks,
-// off-grid times, overridden dates, past days and double-bookings in one pass.
-// `excludeEventId` drops a booking's own calendar event so a reschedule does
-// not conflict with itself.
+// Is `startISO` a slot we would actually have offered under `cfg`? Requires an
+// exact match with that day's slots, which rejects times outside the weekly
+// blocks, off-grid times, overridden dates, past days and double-bookings in one
+// pass.
 async function isSlotAvailable(cfg, startISO, exclude = {}, bypassNotice = false) {
   const start = new Date(startISO);
   if (isNaN(start.getTime())) return false;
-
   const dateStr = start.toLocaleDateString('en-CA', { timeZone: TIMEZONE });
-  const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: TIMEZONE });
-  if (dateStr < todayStr) return false;
-
-  if (isDateInOverrides(dateStr, cfg.unavailableDates)) return false;
-  if (cfg.availableDates && cfg.availableDates.length > 0 && !isDateInOverrides(dateStr, cfg.availableDates)) return false;
-
-  const dayOfWeek = dayOfWeekFromStr(dateStr);
-  const blocks = cfg.weeklyAvailability?.[dayOfWeek] || [];
-  if (blocks.length === 0) return false;
-
-  const noonUTC = new Date(dateStr + 'T12:00:00.000Z');
-  let events = await fetchBusyForPeriod(tzDate(noonUTC, 0, 0), tzDate(noonUTC, 23, 59), exclude.bookingId || null);
-  if (exclude.eventId) events = events.filter(e => e.id !== exclude.eventId);
-
-  const walkTime = dbService.getSettings(ADMIN_ID)?.walk_time ?? 5;
-  const getDriveTime = await createTravelResolver(events, cfg.schoolId);
-  const slots = getAvailableSlotsForDay(noonUTC, blocks, cfg.sessionDuration, events, cfg.schoolId, walkTime, getDriveTime, earliestBookableStart(bypassNotice, cfg.minimumNoticeMinutes ?? null), latestBookableStart(bypassNotice));
+  const slots = await slotsForDate(cfg, dateStr, exclude, bypassNotice);
   return slots.some(s => new Date(s.time).getTime() === start.getTime());
 }
 
@@ -372,7 +391,10 @@ async function isSlotAvailable(cfg, startISO, exclude = {}, bypassNotice = false
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function validateBookingInput(b) {
   if (!b.name || !b.email || !b.time || !b.meetingType) return 'Missing required booking fields';
-  if (typeof b.email !== 'string' || b.email.length > 200 || !EMAIL_RE.test(b.email)) return 'Invalid email address';
+  for (const field of ['name', 'email', 'phone', 'notes', 'location', 'schoolId', 'meetingType', 'time']) {
+    if (b[field] !== undefined && b[field] !== null && typeof b[field] !== 'string') return `Invalid ${field}`;
+  }
+  if (b.email.length > 200 || !EMAIL_RE.test(b.email)) return 'Invalid email address';
   if (String(b.name).length > 100) return 'Name is too long';
   if (b.phone && String(b.phone).length > 40) return 'Phone number is too long';
   // Someone who ticks the box expects a text, so fail loudly here rather than
@@ -382,7 +404,6 @@ function validateBookingInput(b) {
   }
   if (b.notes && String(b.notes).length > 2000) return 'Notes are too long';
   if (b.location && String(b.location).length > 300) return 'Location is too long';
-  if (b.timezone && String(b.timezone).length > 64) return 'Invalid timezone';
   if (isNaN(new Date(b.time).getTime())) return 'Invalid time';
   return null;
 }
@@ -421,6 +442,29 @@ export function buildBookingEvent(booking, start, end) {
   return event;
 }
 
+// Put a new booking on the tutor's Google Calendar, recording the event on it.
+// Returns false if Google refused. The booking is kept either way: turning the
+// student away over it helps nobody, and the tutor is told to add it by hand.
+async function addToCalendar(booking, start, end) {
+  const calendar = getCalendar();
+  if (!calendar) return true;
+  booking.calendarId = loadCalendarConfig().bookingCalendar || 'primary';
+  try {
+    const { data } = await calendar.events.insert({
+      calendarId: booking.calendarId,
+      resource: buildBookingEvent(booking, start, end),
+      conferenceDataVersion: booking.meetingType === 'google-meet' ? 1 : 0,
+      sendUpdates: 'all'
+    });
+    booking.calendarEventId = data.id;
+    booking.meetLink = data.hangoutLink || null;
+    return true;
+  } catch (error) {
+    console.error(`[calendar] could not add booking ${booking.id}:`, error.message);
+    return false;
+  }
+}
+
 // Shared by the public booking form and the admin panel. `options.bypassNotice`
 // skips the minimum-notice floor, and `options.requireCaptcha` is false for the
 // admin path, which is already behind authentication.
@@ -449,15 +493,9 @@ async function handleCreateBooking(req, res, options = {}) {
     const { config, error: configError } = resolveBookingConfig(meetingType, schoolId);
     if (configError) return res.status(400).json({ error: configError });
 
-    // The client only ever offers real, conflict-free future slots, but the
-    // public endpoint must not trust that. Re-derive the day's slots and
-    // require an exact match, the same check the reschedule path uses.
     const startDateTime = new Date(time);
     if (startDateTime.getTime() <= Date.now()) {
       return res.status(400).json({ error: 'That time is in the past. Please pick another.' });
-    }
-    if (!await isSlotAvailable(config, startDateTime.toISOString(), {}, bypassNotice)) {
-      return res.status(409).json({ error: 'That time is no longer available. Please pick another.' });
     }
 
     const duration = config.sessionDuration;
@@ -476,25 +514,15 @@ async function handleCreateBooking(req, res, options = {}) {
       meetingType, location, schoolId, name, email, phone, notes,
       guestEmails,
       sessionDuration: duration,
-      timezone: timezone || null,
+      // An unknown timezone falls back to the tutor's rather than being refused:
+      // a new phone can know a zone name this server does not yet.
+      timezone: isValidTimezone(timezone) ? timezone : null,
       // Coerced, never stored as whatever truthy value arrived on the wire.
       smsConsent: Boolean(smsConsent),
       status: 'confirmed',
       manageToken: crypto.randomBytes(16).toString('hex'),
       createdAt: new Date().toISOString()
     };
-    const calendar = getCalendar();
-    if (calendar) {
-      const { bookingCalendar } = loadCalendarConfig();
-      const calendarEvent = await calendar.events.insert({
-        calendarId: bookingCalendar || 'primary',
-        resource: buildBookingEvent(booking, startDateTime, slotEnd),
-        conferenceDataVersion: meetingType === 'google-meet' ? 1 : 0,
-        sendUpdates: 'all'
-      });
-      booking.calendarEventId = calendarEvent.data.id;
-      booking.meetLink = calendarEvent.data.hangoutLink || null;
-    }
     // Suppress reminders that would otherwise fire immediately for a booking
     // made inside the reminder window. Marking against the configured lead
     // times, not a fixed 24h/1h, keeps a short-notice booking from triggering a
@@ -507,7 +535,20 @@ async function handleCreateBooking(req, res, options = {}) {
     // without it a booking made half an hour out is told "your session is in
     // 1 hour" moments after booking — and, with confirmations on, twice.
     booking.smsSecondSent = booking.reminderSecondSent;
-    addBookingToDisk(booking);
+
+    // The client only ever offers real, conflict-free slots, but the public
+    // endpoint must not trust that, and the slot may have gone since. Checked and
+    // saved under the lock so nobody else can take it in between.
+    const saved = await withBookingLock(async () => {
+      if (!await isSlotAvailable(config, booking.time, {}, bypassNotice)) return null;
+      const calendarFailed = !await addToCalendar(booking, startDateTime, slotEnd);
+      addBookingToDisk(booking);
+      return { calendarFailed };
+    });
+    if (!saved) {
+      return res.status(409).json({ error: 'That time is no longer available. Please pick another.' });
+    }
+
     sendConfirmation(booking);
     // Fire-and-forget, like the email above: sendSms never throws, so Twilio
     // being down cannot turn a successful booking into a 500.
@@ -516,10 +557,12 @@ async function handleCreateBooking(req, res, options = {}) {
     }
     // Tell the tutor too — otherwise a booking is only visible in the calendar
     // invite, and a same-day one suppresses both reminder emails.
-    notifyAdminOfBooking(booking, { createdBy });
-    res.status(201).json({ success: true, booking });
+    notifyAdminOfBooking(booking, { createdBy, calendarFailed: saved.calendarFailed });
+    // The calendar id is usually the tutor's own email address, so it stays here.
+    const { calendarId, ...visible } = booking;
+    res.status(201).json({ success: true, booking: visible, calendarFailed: saved.calendarFailed });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to create booking' });
+    sendFailure(res, error, 'Failed to create booking');
   }
 }
 
@@ -542,20 +585,22 @@ export const getBookings = (req, res) => {
 /* ── Cancel & reschedule ──────────────────────────────────────────────────── */
 
 // Resolve the availability rules (weekly blocks + date overrides) that govern a
-// given booking, based on its meeting type / school. Used both to drive the
-// reschedule UI and to validate a requested new time server-side.
+// given booking, based on its meeting type / school. Used both to show the times
+// it could move to and to validate the one picked.
 function getRescheduleConfig(booking) {
   const sessionDuration = booking.session_duration || 60;
   const mt = loadMeetingTypes().find(t => t.id === booking.meeting_type);
   const minimumNoticeMinutes = mt?.minimumNoticeMinutes ?? null;
+  const availableDates = mt?.availableDates || null;
+  const unavailableDates = mt?.unavailableDates || null;
 
   if (mt && !mt.requiresSchool) {
     return {
       schoolId: '',
       sessionDuration,
       weeklyAvailability: mt.availability || {},
-      availableDates: mt.availableDates || null,
-      unavailableDates: mt.unavailableDates || null,
+      availableDates,
+      unavailableDates,
       minimumNoticeMinutes
     };
   }
@@ -566,8 +611,8 @@ function getRescheduleConfig(booking) {
       schoolId: booking.school_id,
       sessionDuration,
       weeklyAvailability: school?.availability || {},
-      availableDates: null,
-      unavailableDates: null,
+      availableDates,
+      unavailableDates,
       minimumNoticeMinutes
     };
   }
@@ -577,59 +622,44 @@ function getRescheduleConfig(booking) {
     schoolId: booking.school_id || CUSTOM_DRIVE_TIME_ID,
     sessionDuration,
     weeklyAvailability: CUSTOM_LOCATION_AVAILABILITY,
-    availableDates: null,
-    unavailableDates: null,
+    availableDates,
+    unavailableDates,
     minimumNoticeMinutes
   };
 }
 
-// Shape the reschedule config for the client, matching the payload the public
-// /api/availability + /api/availability/days endpoints already expect.
-function rescheduleParams(booking) {
-  const cfg = getRescheduleConfig(booking);
-  return {
-    schoolId: cfg.schoolId,
-    sessionDuration: cfg.sessionDuration,
-    availabilityBlocks: cfg.weeklyAvailability,
-    availableDates: cfg.availableDates,
-    unavailableDates: cfg.unavailableDates,
-    // So the slot picker applies this type's own minimum notice.
-    meetingType: booking.meeting_type
-  };
+// What to leave out of the conflict check when moving a booking: itself.
+function ownEvent(booking) {
+  return { bookingId: booking.id, eventId: booking.calendar_event_id || null };
 }
 
-// Validate that a requested new start time is a real, conflict-free slot for the
-// booking. Same check the initial booking runs, minus the booking's own event.
-async function isSlotAvailableForReschedule(booking, newStartISO, bypassNotice = false) {
-  return isSlotAvailable(getRescheduleConfig(booking), newStartISO, {
-    eventId: booking.calendar_event_id || null,
-    bookingId: booking.id
-  }, bypassNotice);
-}
-
-async function deleteCalendarEvent(eventId) {
-  if (!eventId) return;
+async function deleteCalendarEvent(booking) {
+  if (!booking.calendar_event_id) return;
   const calendar = getCalendar();
   if (!calendar) return;
-  const { bookingCalendar } = loadCalendarConfig();
   try {
-    await calendar.events.delete({ calendarId: bookingCalendar || 'primary', eventId, sendUpdates: 'all' });
+    await calendar.events.delete({
+      calendarId: bookingCalendarId(booking),
+      eventId: booking.calendar_event_id,
+      sendUpdates: 'all'
+    });
   } catch (error) {
-    // Event may have already been removed from Google Calendar — ignore.
+    // Often it was already removed in Google Calendar. Cancel here regardless.
+    console.error(`[calendar] could not remove the event for booking ${booking.id}:`, error.message);
   }
 }
 
-async function patchCalendarEvent(eventId, newStartISO, durationMin) {
-  if (!eventId) return;
+// Move a booking's calendar event. Throws if Google refuses, because the event
+// would still be at the old time and the sync would then move the booking back.
+async function moveCalendarEvent(booking, start) {
+  if (!booking.calendar_event_id) return;
   const calendar = getCalendar();
   if (!calendar) return;
-  const { bookingCalendar } = loadCalendarConfig();
-  const start = new Date(newStartISO);
-  const end = new Date(start.getTime() + (durationMin || 60) * 60 * 1000);
+  const end = new Date(start.getTime() + (booking.session_duration || 60) * 60 * 1000);
   try {
     await calendar.events.patch({
-      calendarId: bookingCalendar || 'primary',
-      eventId,
+      calendarId: bookingCalendarId(booking),
+      eventId: booking.calendar_event_id,
       resource: {
         start: { dateTime: start.toISOString(), timeZone: TIMEZONE },
         end: { dateTime: end.toISOString(), timeZone: TIMEZONE }
@@ -637,7 +667,11 @@ async function patchCalendarEvent(eventId, newStartISO, durationMin) {
       sendUpdates: 'all'
     });
   } catch (error) {
-    // Best-effort — the local record is still updated below.
+    console.error(`[calendar] could not move the event for booking ${booking.id}:`, error.message);
+    // The event is not in this account's calendar at all, so there is nothing to
+    // move and nothing for the sync to move back.
+    if ([404, 410].includes(googleErrorCode(error))) return;
+    throw new CalendarUnavailableError('The calendar couldn\u2019t be updated, so the session has not been moved. Please try again in a few minutes.');
   }
 }
 
@@ -663,7 +697,7 @@ function toPublicBooking(b) {
 const businessName = () => dbService.getSettings(ADMIN_ID)?.business_name || '';
 
 async function performCancel(booking) {
-  await deleteCalendarEvent(booking.calendar_event_id);
+  await deleteCalendarEvent(booking);
   dbService.updateBookingStatus(booking.user_id, booking.id, 'cancelled');
   sendCancellation(booking);
   // Fire-and-forget beside the email. Both the admin and the student's own
@@ -672,18 +706,28 @@ async function performCancel(booking) {
 }
 
 async function performReschedule(booking, time, bypassNotice = false) {
-  const ok = await isSlotAvailableForReschedule(booking, time, bypassNotice);
-  if (!ok) return { error: 'That time is no longer available. Please pick another.', code: 409 };
-  await patchCalendarEvent(booking.calendar_event_id, time, booking.session_duration);
-  const date = new Date(time).toLocaleDateString('en-CA', { timeZone: TIMEZONE });
-  dbService.updateBookingSchedule(booking.user_id, booking.id, { date, time });
+  const start = new Date(time);
+  if (typeof time !== 'string' || isNaN(start.getTime())) return { error: 'Invalid time', code: 400 };
+
+  // Under the lock for the same reason as a new booking: nobody else may take the
+  // slot between the check and the save.
+  const moved = await withBookingLock(async () => {
+    if (!await isSlotAvailable(getRescheduleConfig(booking), start.toISOString(), ownEvent(booking), bypassNotice)) return false;
+    await moveCalendarEvent(booking, start);
+    dbService.updateBookingSchedule(booking.user_id, booking.id, {
+      date: start.toLocaleDateString('en-CA', { timeZone: TIMEZONE }),
+      time: start.toISOString()
+    });
+    return true;
+  });
+  if (!moved) return { error: 'That time is no longer available. Please pick another.', code: 409 };
 
   // updateBookingSchedule clears sms_second_sent so the new time gets its own
   // reminder. If the new time is already inside the reminder window, though,
   // re-mark it: otherwise moving a session to start within the hour sends a
   // "rescheduled" text and a "your session is in 1 hour" text back to back.
   const reminders = loadReminderConfig();
-  if (new Date(time).getTime() - Date.now() <= reminders.secondMinutes * 60 * 1000) {
+  if (start.getTime() - Date.now() <= reminders.secondMinutes * 60 * 1000) {
     dbService.markReminderSent(booking.id, 'sms');
   }
 
@@ -693,11 +737,11 @@ async function performReschedule(booking, time, bypassNotice = false) {
   return { booking: updated };
 }
 
-// Admin: fetch a single booking plus the rules needed to reschedule it.
+// Admin: fetch a single booking, plus what the slot picker sends to move it.
 export const getBooking = (req, res) => {
   const booking = dbService.getBookingById(ADMIN_ID, req.params.id);
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
-  res.json({ booking, reschedule: rescheduleParams(booking) });
+  res.json({ booking, reschedule: { bookingId: booking.id } });
 };
 
 // Admin: cancel a booking by id.
@@ -708,7 +752,7 @@ export const cancelBooking = async (req, res) => {
     await performCancel(booking);
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to cancel booking' });
+    sendFailure(res, error, 'Failed to cancel booking');
   }
 };
 
@@ -722,15 +766,20 @@ export const rescheduleBooking = async (req, res) => {
     if (result.error) return res.status(result.code || 400).json({ error: result.error });
     res.json({ success: true, booking: result.booking });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to reschedule booking' });
+    sendFailure(res, error, 'Failed to reschedule booking');
   }
 };
 
-// Public (token-scoped): fetch a booking and its reschedule rules.
+// Once a session has started, its record is history: the student can no longer
+// move or cancel it. The tutor still can, from the admin panel.
+const hasStarted = booking => new Date(booking.time).getTime() <= Date.now();
+
+// Public (token-scoped): fetch a booking, plus what the slot picker sends to
+// move it.
 export const getManagedBooking = (req, res) => {
   const booking = dbService.getBookingByToken(req.params.token);
   if (!booking) return res.status(404).json({ error: 'Booking not found' });
-  res.json({ booking: toPublicBooking(booking), reschedule: rescheduleParams(booking) });
+  res.json({ booking: toPublicBooking(booking), reschedule: { manageToken: booking.manage_token } });
 };
 
 // Public (token-scoped): cancel a booking.
@@ -738,10 +787,13 @@ export const cancelManagedBooking = async (req, res) => {
   try {
     const booking = dbService.getBookingByToken(req.params.token);
     if (!booking) return res.status(404).json({ error: 'Booking not found' });
-    if (booking.status !== 'cancelled') await performCancel(booking);
+    if (booking.status !== 'cancelled') {
+      if (hasStarted(booking)) return res.status(400).json({ error: 'This session has already taken place.' });
+      await performCancel(booking);
+    }
     res.json({ success: true });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to cancel booking' });
+    sendFailure(res, error, 'Failed to cancel booking');
   }
 };
 
@@ -751,10 +803,11 @@ export const rescheduleManagedBooking = async (req, res) => {
     const booking = dbService.getBookingByToken(req.params.token);
     if (!booking) return res.status(404).json({ error: 'Booking not found' });
     if (booking.status === 'cancelled') return res.status(400).json({ error: 'Cannot reschedule a cancelled booking' });
+    if (hasStarted(booking)) return res.status(400).json({ error: 'This session has already taken place.' });
     const result = await performReschedule(booking, req.body.time);
     if (result.error) return res.status(result.code || 400).json({ error: result.error });
     res.json({ success: true, booking: toPublicBooking(result.booking) });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to reschedule booking' });
+    sendFailure(res, error, 'Failed to reschedule booking');
   }
 };

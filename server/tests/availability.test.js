@@ -47,6 +47,13 @@ test('getAvailableSlotsForDay generates 5-minute-stepped slots that fit the bloc
   assert.strictEqual(slots[slots.length - 1].time, '2026-06-10T09:30:00.000Z');
 });
 
+test('events shown as "Free" in Google Calendar do not block slots', () => {
+  const day = { start: { date: '2026-06-10' }, end: { date: '2026-06-11' } };
+  const slots = event => getAvailableSlotsForDay(DAY, [{ start: '09:00', end: '10:00' }], 30, [event], 'school-1', 5);
+  assert.strictEqual(slots(day).length, 0, 'an all-day "Busy" event blocks the day');
+  assert.strictEqual(slots({ ...day, transparency: 'transparent' }).length, 7);
+});
+
 test('getAvailableSlotsForDay removes slots overlapping a calendar event', () => {
   const events = [{
     start: { dateTime: '2026-06-10T09:00:00.000Z' },

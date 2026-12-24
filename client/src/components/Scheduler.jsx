@@ -1,15 +1,21 @@
-import { useState, useEffect, useRef } from 'react'
-import { format, getDay } from 'date-fns'
+import { useState, useEffect } from 'react'
+import { format } from 'date-fns'
 import { adminFetch } from '../auth'
+import { fetchOpenTimes } from '../openTimes'
 import './scheduler.css'
 
 /*
  * Self-contained date + time-slot picker that talks to the public
- * /api/availability/days and /api/availability endpoints. Driven entirely by a
- * `params` object resolved server-side ({ schoolId, sessionDuration,
- * availabilityBlocks, availableDates, unavailableDates }), so the same component
- * powers both the admin reschedule modal and the public /manage page.
+ * /api/availability/days and /api/availability endpoints. `params` says what is
+ * being booked and is sent as is: { meetingType, schoolId } for a new booking,
+ * { manageToken } or { bookingId } to move an existing one. The server works out
+ * the hours, so the same component powers the admin panel and the public /manage
+ * page.
  */
+
+// Admin bookings have no limit on how far ahead they can be; this only stops the
+// calendar's "next month" button from running forever.
+const ADMIN_ADVANCE_DAYS = 3650
 
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December']
@@ -37,16 +43,6 @@ const fmtTzAbbr = (date, tz) => {
   } catch { return tz }
 }
 
-function isDateInOverrides(date, overrides) {
-  if (!overrides || !Array.isArray(overrides)) return false
-  const target = format(date, 'yyyy-MM-dd')
-  return overrides.some(o => {
-    if (typeof o === 'string') return o === target
-    if (o.start && o.end) return target >= o.start && target <= o.end
-    return false
-  })
-}
-
 // `admin` switches to the authenticated availability endpoints, which show
 // times inside the minimum-notice window — the admin is allowed to book those.
 export default function Scheduler({ params, onPick, maxAdvanceDays = 90, busy = false, timezone, admin = false }) {
@@ -61,93 +57,41 @@ export default function Scheduler({ params, onPick, maxAdvanceDays = 90, busy = 
   const [slots, setSlots] = useState([])
   const [selectedTime, setSelectedTime] = useState(null)
   const [loadingSlots, setLoadingSlots] = useState(false)
-  const reqRef = useRef(0)
+  const [error, setError] = useState('')
+  // The parent may build `params` afresh on every render; compare it by content.
+  const target = JSON.stringify(params)
 
-  const fetchDays = async (year, month) => {
-    if (!params) return
+  // Both effects ignore a reply that arrives after a newer request was made.
+  useEffect(() => {
+    let outdated = false
+    setAvailableDates(null)
     setLoadingDays(true)
-    try {
-      const res = await call(path('/availability/days'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          year, month,
-          schoolId: params.schoolId,
-          sessionDuration: params.sessionDuration,
-          availabilityBlocks: params.availabilityBlocks,
-          availableDates: params.availableDates,
-          unavailableDates: params.unavailableDates,
-          meetingType: params.meetingType
-        })
-      })
-      if (res.ok) {
-        const data = await res.json()
-        setAvailableDates(new Set(data.availableDates))
-      }
-    } catch {
-      /* leave previous state */
-    } finally {
-      setLoadingDays(false)
-    }
-  }
+    setError('')
+    fetchOpenTimes(path('/availability/days'), { ...params, ...view }, call)
+      .then(data => { if (!outdated) setAvailableDates(new Set(data.availableDates)) })
+      .catch(err => { if (!outdated) setError(err.message) })
+      .finally(() => { if (!outdated) setLoadingDays(false) })
+    return () => { outdated = true }
+  }, [view, target])
 
-  useEffect(() => { fetchDays(view.year, view.month) }, [view.year, view.month, params])
-
-  const fetchSlots = async (date) => {
-    const dayOfWeek = getDay(date)
-    const dayBlocks = (params.availabilityBlocks || {})[dayOfWeek] || []
-    const reqId = ++reqRef.current
-    if (dayBlocks.length === 0) { setSlots([]); return }
-    setLoadingSlots(true)
-    try {
-      const res = await call(path('/availability'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: format(date, 'yyyy-MM-dd'),
-          schoolId: params.schoolId,
-          sessionDuration: params.sessionDuration,
-          availabilityBlocks: dayBlocks,
-          availableDates: params.availableDates,
-          unavailableDates: params.unavailableDates,
-          meetingType: params.meetingType
-        })
-      })
-      if (reqId !== reqRef.current) return
-      if (res.ok) {
-        const data = await res.json()
-        setSlots(data.slots.map(s => new Date(s.time)))
-      } else {
-        setSlots([])
-      }
-    } catch {
-      if (reqId === reqRef.current) setSlots([])
-    } finally {
-      if (reqId === reqRef.current) setLoadingSlots(false)
-    }
-  }
-
-  const handleDateSelect = (date) => {
-    setSelectedDate(date)
+  useEffect(() => {
+    setSlots([])
     setSelectedTime(null)
-    fetchSlots(date)
-  }
+    if (!selectedDate) return
+    let outdated = false
+    setLoadingSlots(true)
+    setError('')
+    fetchOpenTimes(path('/availability'), { ...params, date: format(selectedDate, 'yyyy-MM-dd') }, call)
+      .then(data => { if (!outdated) setSlots(data.slots.map(s => new Date(s.time))) })
+      .catch(err => { if (!outdated) setError(err.message) })
+      .finally(() => { if (!outdated) setLoadingSlots(false) })
+    return () => { outdated = true }
+  }, [selectedDate, target])
 
   const maxDate = new Date(today)
-  maxDate.setDate(today.getDate() + maxAdvanceDays)
+  maxDate.setDate(today.getDate() + (admin ? ADMIN_ADVANCE_DAYS : maxAdvanceDays))
 
-  const isDateDisabled = (date) => {
-    const d = new Date(date.getFullYear(), date.getMonth(), date.getDate())
-    const t = new Date(today.getFullYear(), today.getMonth(), today.getDate())
-    if (d < t) return true
-    if (d > maxDate) return true
-    if (params) {
-      if (isDateInOverrides(date, params.unavailableDates)) return true
-      if (params.availableDates && params.availableDates.length > 0 && !isDateInOverrides(date, params.availableDates)) return true
-    }
-    if (availableDates !== null) return !availableDates.has(format(date, 'yyyy-MM-dd'))
-    return false
-  }
+  const isDateDisabled = (date) => !availableDates?.has(format(date, 'yyyy-MM-dd'))
 
   const firstOfMonth = new Date(view.year, view.month, 1)
   const startPad = firstOfMonth.getDay()
@@ -173,7 +117,7 @@ export default function Scheduler({ params, onPick, maxAdvanceDays = 90, busy = 
         type="button"
         className={'cal-day' + (!disabled ? ' avail' : '') + (isSelected ? ' selected' : '') + (isToday ? ' today' : '')}
         disabled={disabled}
-        onClick={() => !disabled && handleDateSelect(date)}
+        onClick={() => !disabled && setSelectedDate(date)}
       >
         {d}
       </button>
@@ -181,6 +125,8 @@ export default function Scheduler({ params, onPick, maxAdvanceDays = 90, busy = 
   }
 
   return (
+    <>
+    {error && <div className="message error" role="alert">{error}</div>}
     <div className="date-time-layout">
       <div className="form-group" style={{ margin: 0 }}>
         <label>Choose a new date</label>
@@ -236,5 +182,6 @@ export default function Scheduler({ params, onPick, maxAdvanceDays = 90, busy = 
         )}
       </div>
     </div>
+    </>
   )
 }

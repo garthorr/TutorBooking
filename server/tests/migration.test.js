@@ -75,12 +75,14 @@ function seedOldDatabase(dir) {
     INSERT INTO bookings (
       id, user_id, date, time, meeting_type, location, name, email, phone,
       session_duration, status, manage_token, reminder_first_sent,
-      reminder_second_sent, client_timezone
-    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)
+      reminder_second_sent, client_timezone, calendar_event_id
+    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 'event-1')
   `).run(
     'legacy-1', '2099-01-01', '2099-01-01T15:00:00.000Z', 'phone-call', 'Phone Call',
     'Jordan Lee', 'jordan@example.com', '(555) 234-5678', 45, 'confirmed', 'tok-legacy', 'America/New_York'
   );
+  db.exec('CREATE TABLE calendar_config (user_id INTEGER PRIMARY KEY, check_calendars TEXT NOT NULL, booking_calendar TEXT NOT NULL)');
+  db.prepare("INSERT INTO calendar_config VALUES (1, '[]', 'work@example.com')").run();
   db.close();
 }
 
@@ -111,6 +113,11 @@ test('additive SMS migrations on a pre-feature database', async (t) => {
       const row = migrated.prepare('SELECT * FROM bookings WHERE id = ?').get('legacy-1');
       assert.strictEqual(row.sms_consent, 0);
       assert.strictEqual(row.sms_second_sent, 0);
+    });
+
+    await t.test('an existing calendar event is recorded as being in the selected calendar', () => {
+      const row = migrated.prepare('SELECT calendar_id FROM bookings WHERE id = ?').get('legacy-1');
+      assert.strictEqual(row.calendar_id, 'work@example.com');
     });
 
     await t.test('every other column on that row is untouched', () => {

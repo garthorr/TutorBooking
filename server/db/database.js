@@ -200,6 +200,21 @@ if (!bookingColumns.includes('guest_emails')) {
   db.prepare('ALTER TABLE bookings ADD COLUMN guest_emails TEXT').run();
 }
 
+// Migration: which Google calendar each booking's event lives in. Without it the
+// sync looked for every event in whichever calendar is selected now, so picking a
+// different one made every upcoming booking look deleted. Existing events are in
+// the calendar selected at the time of this upgrade.
+if (!bookingColumns.includes('calendar_id')) {
+  console.log('Adding calendar_id column to bookings table...');
+  db.prepare('ALTER TABLE bookings ADD COLUMN calendar_id TEXT').run();
+  db.prepare(`
+    UPDATE bookings SET calendar_id = COALESCE(
+      (SELECT booking_calendar FROM calendar_config WHERE calendar_config.user_id = bookings.user_id),
+      'primary'
+    ) WHERE calendar_event_id IS NOT NULL
+  `).run();
+}
+
 /**
  * Initialize a default admin user if no users exist
  */

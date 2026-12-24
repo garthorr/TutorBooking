@@ -92,10 +92,18 @@ test('resolveBookingEvents confirms a missing event with a direct get, so a move
 
 test('resolveBookingEvents reports a genuinely deleted event as null', async () => {
   const b = bookingAt('b1', 'gone', '2026-06-10T15:00:00.000Z');
-  const cal = fakeCalendar({ listPages: [[]] });
+  const cal = fakeCalendar({ listPages: [[]], getThrows: Object.assign(new Error('Gone'), { code: 410 }) });
   const resolved = await resolveBookingEvents(cal, 'primary', [b]);
   assert.strictEqual(resolved.get('b1'), null);
   assert.strictEqual(decideSyncAction(b, resolved.get('b1')).type, 'cancel');
+});
+
+test('resolveBookingEvents does not read "not in this calendar" as deleted', async () => {
+  // Google still returns deleted events, marked cancelled. A 404 means the event
+  // was never in the calendar being asked, e.g. another account is connected.
+  const b = bookingAt('b1', 'elsewhere', '2026-06-10T15:00:00.000Z');
+  const resolved = await resolveBookingEvents(fakeCalendar({ listPages: [[]] }), 'primary', [b]);
+  assert.strictEqual(resolved.has('b1'), false, 'left alone, so the session is not cancelled');
 });
 
 test('resolveBookingEvents falls back to gets when the list call fails', async () => {
